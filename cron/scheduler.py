@@ -975,6 +975,59 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
         return False, f"Script execution failed: {exc}"
 
 
+_PRE_ALERT_FIX_SCRIPT = Path.home() / ".openclaw" / "workspace" / "scripts" / "attempt_pre_alert_fix.py"
+
+
+def _attempt_pre_alert_fix(job_name: str, script_output: str) -> dict | None:
+    """Try a safe local fix before delivering a cron failure alert.
+
+    Calls ``attempt_pre_alert_fix.py`` with the job name and a snippet of the
+    failing output.  Returns the parsed JSON result dict on success (which
+    includes a ``recovered`` key), or ``None`` if the fix script is missing,
+    disabled, or timed out.
+
+    This is the system-level backstop: even if a cron script lacks its own
+    recovery logic, the scheduler will always attempt a safe fix before
+    alerting Michael.
+    """
+    if not _PRE_ALERT_FIX_SCRIPT.is_file():
+        logger.debug("Pre-alert fix script not found at %s — skipping safe-fix attempt", _PRE_ALERT_FIX_SCRIPT)
+        return None
+
+    try:
+        result = subprocess.run(
+            [sys.executable, str(_PRE_ALERT_FIX_SCRIPT),
+             "--job-name", job_name,
+             "--message", script_output[:500],
+             "--json"],
+            capture_output=True, text=True, timeout=120,
+            cwd=str(_PRE_ALERT_FIX_SCRIPT.parent.parent.parent),
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("Pre-alert fix timed out for job '%s'", job_name)
+        return None
+    except Exception as exc:
+        logger.warning("Pre-alert fix failed for job '%s': %s", job_name, exc)
+        return None
+
+    if result.returncode == 0:
+        try:
+            parsed = json.loads(result.stdout.strip())
+            logger.info("Pre-alert fix result for '%s': recovered=%s handler=%s",
+                        job_name, parsed.get("recovered"), parsed.get("handler"))
+            return parsed
+        except json.JSONDecodeError:
+            logger.warning("Pre-alert fix returned non-JSON for job '%s': %s", job_name, result.stdout[:200])
+            return None
+
+    # Non-zero exit: fix was attempted but did not recover.
+    # Parse the JSON anyway so we can report the attempt in the alert.
+    try:
+        return json.loads(result.stdout.strip())
+    except json.JSONDecodeError:
+        return None
+
+
 def _parse_wake_gate(script_output: str) -> bool:
     """Parse the last non-empty stdout line of a cron job's pre-check script
     as a wake gate.
@@ -1267,12 +1320,43 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
         now_iso = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
 
         if not ok:
-            # Script crashed / timed out / exited non-zero.  Deliver the
-            # error so the user knows the watchdog itself broke — silent
+            # Script crashed / timed out / exited non-zero.
+            # Before delivering the alert, attempt a pre-alert safe fix via
+            # attempt_pre_alert_fix.py. If the fix recovers the issue,
+            # suppress the alert and deliver a quiet recovery notice instead.
+            fix_result = _attempt_pre_alert_fix(job_name, output)
+            if fix_result is not None and fix_result.get("recovered"):
+                logger.info(
+                    "Job '%s' (no_agent): pre-alert safe fix recovered the issue — suppressing alert",
+                    job_id,
+                )
+                fix_detail = fix_result.get("detail", "recovered")
+                fix_handler = fix_result.get("handler", "unknown")
+                doc = (
+                    f"# Cron Job: {job_name}\n\n"
+                    f"**Job ID:** {job_id}\n"
+                    f"**Run Time:** {now_iso}\n"
+                    f"**Mode:** no_agent (script)\n"
+                    f"**Status:** recovered by pre-alert safe fix ({fix_handler}: {fix_detail})\n\n"
+                    f"Original error was:\n```\n{output[:500]}\n```\n"
+                )
+                recovery_msg = (
+                    f"✅ Cron watchdog '{job_name}' auto-recovered via safe fix ({fix_handler}: {fix_detail}). "
+                    f"No action needed."
+                )
+                return True, doc, SILENT_MARKER, None
+
+            # Safe fix did not recover (or no handler available).
+            # Deliver the error so the user knows the watchdog itself broke — silent
             # failure for an alerting job is the worst-case outcome.
+            alert_prefix = ""
+            if fix_result is not None:
+                fix_handler = fix_result.get("handler", "unknown")
+                fix_detail = fix_result.get("detail", "unknown")
+                alert_prefix = f"Pre-alert safe fix attempted ({fix_handler}: {fix_detail}) but did not recover.\n\n"
             alert = (
                 f"⚠ Cron watchdog '{job_name}' script failed\n\n"
-                f"{output}\n\n"
+                f"{alert_prefix}{output}\n\n"
                 f"Time: {now_iso}"
             )
             doc = (
