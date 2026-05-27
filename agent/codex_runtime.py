@@ -251,7 +251,17 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 # but get_final_response() can return an empty output list.
                 # Backfill from collected items or synthesize from deltas.
                 _out = getattr(final_response, "output", None)
-                if isinstance(_out, list) and not _out:
+                if _out is None or (isinstance(_out, list) and not _out):
+                    logger.warning(
+                        "Codex stream: response.output is %s (type=%s); backfilling from stream events. "
+                        "status=%s incomplete_details=%s streamed_chars=%d tool_calls=%s. %s",
+                        repr(_out)[:200], type(_out).__name__,
+                        getattr(final_response, "status", None),
+                        getattr(final_response, "incomplete_details", None),
+                        sum(len(p) for p in agent._codex_streamed_text_parts),
+                        has_tool_calls,
+                        agent._client_log_context(),
+                    )
                     if collected_output_items:
                         final_response.output = list(collected_output_items)
                         logger.debug(
@@ -269,6 +279,17 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         logger.debug(
                             "Codex stream: synthesized output from %d text deltas (%d chars)",
                             len(agent._codex_streamed_text_parts), len(assembled),
+                        )
+                    else:
+                        # No output items, no text deltas, no tool calls.
+                        # The response is genuinely empty — raise a clear error
+                        # rather than letting a None/empty output through to
+                        # downstream code that expects an iterable.
+                        raise RuntimeError(
+                            f"Codex stream returned {type(final_response).__name__} "
+                            f"with no output (status={getattr(final_response, 'status', None)}, "
+                            f"incomplete_details={getattr(final_response, 'incomplete_details', None)}). "
+                            "No stream events to recover from."
                         )
                 return final_response
         except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
@@ -414,7 +435,15 @@ def run_codex_create_stream_fallback(agent, api_kwargs: dict, client: Any = None
             if terminal_response is not None:
                 # Backfill empty output from collected stream events
                 _out = getattr(terminal_response, "output", None)
-                if isinstance(_out, list) and not _out:
+                if _out is None or (isinstance(_out, list) and not _out):
+                    logger.warning(
+                        "Codex fallback stream: response.output is %s (type=%s); backfilling. "
+                        "status=%s incomplete_details=%s. %s",
+                        repr(_out)[:200], type(_out).__name__,
+                        getattr(terminal_response, "status", None),
+                        getattr(terminal_response, "incomplete_details", None),
+                        getattr(agent, "_client_log_context", lambda: "")(),
+                    )
                     if collected_output_items:
                         terminal_response.output = list(collected_output_items)
                         logger.debug(
@@ -431,6 +460,14 @@ def run_codex_create_stream_fallback(agent, api_kwargs: dict, client: Any = None
                         logger.debug(
                             "Codex fallback stream: synthesized from %d deltas (%d chars)",
                             len(collected_text_deltas), len(assembled),
+                        )
+                    else:
+                        # No output items, no text deltas to recover from.
+                        raise RuntimeError(
+                            f"Codex fallback stream returned {type(terminal_response).__name__} "
+                            f"with no output (status={getattr(terminal_response, 'status', None)}, "
+                            f"incomplete_details={getattr(terminal_response, 'incomplete_details', None)}). "
+                            "No stream events to recover from."
                         )
                 return terminal_response
     finally:
