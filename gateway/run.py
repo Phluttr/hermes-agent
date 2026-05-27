@@ -296,15 +296,10 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
 
 
 def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
-    """Sanitize final gateway replies before sending them to high-noise chats.
-
-    Telegram is Bob's mobile inbox, so it should receive concise, safe provider
-    failure categories instead of raw HTTP bodies, request IDs, or policy text.
-    Other platforms keep the existing behaviour for now.
-    """
+    """Sanitize final gateway replies before sending them to chat surfaces."""
     if not text:
         return text
-    if _gateway_platform_value(platform) != "telegram":
+    if _gateway_platform_value(platform) not in {"discord", "telegram"}:
         return text
 
     redacted = _redact_gateway_user_facing_secrets(str(text))
@@ -320,11 +315,12 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         return None
     if _GATEWAY_INTERNAL_FALLBACK_STATUS_RE.search(text):
         return None
-    if _gateway_platform_value(platform) != "telegram":
+    platform_value = _gateway_platform_value(platform)
+    if platform_value not in {"discord", "telegram"}:
         return text
 
     text = _redact_gateway_user_facing_secrets(text)
-    if _TELEGRAM_NOISY_STATUS_RE.search(text):
+    if platform_value == "telegram" and _TELEGRAM_NOISY_STATUS_RE.search(text):
         return None
     if _looks_like_gateway_provider_error(text):
         return _gateway_provider_error_reply(text)
