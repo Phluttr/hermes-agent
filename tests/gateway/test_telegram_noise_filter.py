@@ -30,6 +30,20 @@ def test_non_telegram_status_is_unchanged():
     assert _prepare_gateway_status_message("local", "lifecycle", message) == message
 
 
+def test_gateway_suppresses_internal_fallback_status_on_discord():
+    """Fallback state changes belong in logs, not permanent chat messages."""
+    noisy_messages = [
+        "⚠️ Non-retryable error (HTTP None) — trying fallback...",
+        "🔄 Primary model failed — switching to fallback: glm-5.1 via ollama-cloud",
+        "⚠️ Max retries (3) exhausted — trying fallback...",
+        "⚠️ Empty/malformed response — switching to fallback...",
+        "⚠️ Rate limited — switching to fallback provider...",
+    ]
+
+    for message in noisy_messages:
+        assert _prepare_gateway_status_message(Platform.DISCORD, "lifecycle", message) is None
+
+
 def test_telegram_status_sanitizes_raw_provider_security_errors():
     """Provider policy/security bodies should be replaced before chat delivery."""
     raw = (

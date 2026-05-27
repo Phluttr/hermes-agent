@@ -85,6 +85,17 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_GATEWAY_INTERNAL_FALLBACK_STATUS_RE = re.compile(
+    r"("
+    r"primary\s+model\s+failed\s+.+\s+switching\s+to\s+fallback"
+    r"|non-retryable\s+error\s+\(http\s+[^)]*\)\s+.+\s+trying\s+fallback"
+    r"|max\s+retries\s+\(\d+\).*(?:trying\s+fallback|exhausted|invalid\s+responses)"
+    r"|empty/malformed\s+response\s+.+\s+switching\s+to\s+fallback"
+    r"|rate\s+limited\s+.+\s+switching\s+to\s+fallback"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
 _GATEWAY_PROVIDER_ERROR_RE = re.compile(
     r"("  # infrastructure/provider error preambles, not ordinary assistant prose
     r"api\s+(?:call\s+)?failed"
@@ -306,6 +317,8 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
     """Filter/sanitize agent status callbacks before platform delivery."""
     text = str(message or "").strip()
     if not text:
+        return None
+    if _GATEWAY_INTERNAL_FALLBACK_STATUS_RE.search(text):
         return None
     if _gateway_platform_value(platform) != "telegram":
         return text
