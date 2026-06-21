@@ -866,6 +866,61 @@ class TestDeliverResultErrorReturns:
         assert result is not None
         assert "no delivery target" in result
 
+    def test_delivery_retries_discord_429_retry_after(self):
+        """A transient standalone delivery 429 should be retried before surfacing an error."""
+        from gateway.config import Platform
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.DISCORD: pconfig}
+        send_mock = AsyncMock(
+            side_effect=[
+                {"error": "Discord API error (429): {\"retry_after\":0.01}"},
+                {"success": True},
+            ]
+        )
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("tools.send_message_tool._send_to_platform", new=send_mock), \
+             patch("cron.scheduler.time.sleep") as sleep_mock, \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}):
+            job = {
+                "id": "retry-job",
+                "deliver": "origin",
+                "origin": {"platform": "discord", "chat_id": "123"},
+            }
+            result = _deliver_result(job, "Output.")
+
+        assert result is None
+        assert send_mock.call_count == 2
+        sleep_mock.assert_called_once()
+
+    def test_delivery_returns_error_after_exhausting_429_retries(self):
+        """Persistent standalone delivery 429s remain visible after the retry budget."""
+        from gateway.config import Platform
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.DISCORD: pconfig}
+        send_mock = AsyncMock(return_value={"error": "Discord API error (429): retry_after=0.01"})
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("tools.send_message_tool._send_to_platform", new=send_mock), \
+             patch("cron.scheduler.time.sleep"), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}):
+            job = {
+                "id": "retry-job",
+                "deliver": "origin",
+                "origin": {"platform": "discord", "chat_id": "123"},
+            }
+            result = _deliver_result(job, "Output.")
+
+        assert result is not None
+        assert "429" in result
+        assert send_mock.call_count == 3
+
 
 class TestRunJobSessionPersistence:
     def test_run_job_passes_session_db_and_cron_platform(self, tmp_path):

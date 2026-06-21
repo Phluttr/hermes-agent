@@ -6824,13 +6824,27 @@ async def _standalone_send(
             url = f"https://discord.com/api/v10/channels/{chat_id}/messages"
 
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
-            # Send text message (skip if empty and media is present)
+            # Send text message (skip if empty and media is present). Discord can
+            # briefly return 429 even for small non-global buckets; honor the
+            # advertised retry_after once before surfacing a delivery failure so
+            # cron/report delivery does not self-page on sub-second backpressure.
             if message.strip() or not media_files:
-                async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
-                    if resp.status not in {200, 201}:
+                for attempt in range(2):
+                    async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
+                        if resp.status in {200, 201}:
+                            last_data = await resp.json()
+                            break
                         body = await resp.text()
+                        if resp.status == 429 and attempt == 0:
+                            retry_after = 1.0
+                            try:
+                                payload = json.loads(body)
+                                retry_after = max(float(payload.get("retry_after", retry_after)), 0.0)
+                            except Exception:
+                                logger.debug("Discord standalone send could not parse 429 body: %s", body)
+                            await asyncio.sleep(min(retry_after + 0.1, 5.0))
+                            continue
                         return {"error": f"Discord API error ({resp.status}): {body}"}
-                    last_data = await resp.json()
 
             # Send each media file as a separate multipart upload
             for media_path, _is_voice in media_files:

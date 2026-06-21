@@ -243,8 +243,9 @@ def test_run_job_no_agent_wake_gate_is_silent(hermes_env):
     assert final_response == SILENT_MARKER
 
 
-def test_run_job_no_agent_script_failure_delivers_error(hermes_env):
+def test_run_job_no_agent_script_failure_delivers_error(hermes_env, monkeypatch):
     """Non-zero exit → success=False, error alert is the delivered message."""
+    monkeypatch.setenv("HERMES_CRON_PRE_ALERT_FIX", str(hermes_env / "scripts" / "missing_safe_fix.py"))
     from cron.jobs import create_job
     from cron.scheduler import run_job
 
@@ -259,6 +260,56 @@ def test_run_job_no_agent_script_failure_delivers_error(hermes_env):
     assert error is not None
     assert "oops" in final_response or "exited with code 3" in final_response
     assert "Cron watchdog" in final_response  # alert header
+    assert "Pre-alert fix attempted" in final_response
+
+
+def test_run_job_no_agent_pre_alert_fix_recovery_is_silent(hermes_env, monkeypatch):
+    """If the local safe-fix hook recovers a no_agent failure, suppress the alert."""
+    from cron.jobs import create_job
+    from cron.scheduler import run_job, SILENT_MARKER
+
+    script_path = hermes_env / "scripts" / "broken.sh"
+    script_path.write_text("#!/bin/bash\necho failed\nexit 3\n")
+    hook_path = hermes_env / "scripts" / "safe_fix.py"
+    hook_path.write_text(
+        "import json\n"
+        "print(json.dumps({'recovered': True, 'detail': 'fixed'}))\n"
+    )
+    monkeypatch.setenv("HERMES_CRON_PRE_ALERT_FIX", str(hook_path))
+
+    job = create_job(
+        prompt=None, schedule="every 5m", script="broken.sh", no_agent=True, deliver="local"
+    )
+    success, doc, final_response, error = run_job(job)
+    assert success is True
+    assert error is None
+    assert final_response == SILENT_MARKER
+    assert "recovered by pre-alert fix" in doc
+
+
+def test_run_job_no_agent_pre_alert_fix_failure_is_reported(hermes_env, monkeypatch):
+    """Unrecovered failures still page, with the attempted fix context attached."""
+    from cron.jobs import create_job
+    from cron.scheduler import run_job
+
+    script_path = hermes_env / "scripts" / "broken.sh"
+    script_path.write_text("#!/bin/bash\necho failed\nexit 3\n")
+    hook_path = hermes_env / "scripts" / "safe_fix.py"
+    hook_path.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'recovered': False, 'detail': 'still bad'}))\n"
+        "sys.exit(1)\n"
+    )
+    monkeypatch.setenv("HERMES_CRON_PRE_ALERT_FIX", str(hook_path))
+
+    job = create_job(
+        prompt=None, schedule="every 5m", script="broken.sh", no_agent=True, deliver="local"
+    )
+    success, doc, final_response, error = run_job(job)
+    assert success is False
+    assert error is not None
+    assert "Pre-alert fix attempted, not recovered" in final_response
+    assert "still bad" in final_response
 
 
 def test_run_job_no_agent_never_invokes_aiagent(hermes_env):

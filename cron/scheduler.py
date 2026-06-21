@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -31,7 +32,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -905,6 +906,54 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 delivery_errors.extend(target_errors)
                 continue
 
+            # Delivery backpressure (especially Discord 429s with tiny
+            # retry_after windows) is a transport problem, not a cron/script
+            # failure. Try a bounded retry before recording a delivery error so
+            # no-agent reports do not self-page while the platform bucket is
+            # briefly saturated. Keep this narrow: only retry explicit 429/rate
+            # limit style errors, cap the sleep, and still surface persistent
+            # failure after the budget is exhausted.
+            attempts = 1
+            while result and _is_delivery_backpressure_error(result.get("error")) and attempts < 3:
+                delay = _delivery_backpressure_delay(result.get("error"))
+                logger.info(
+                    "Job '%s': transient delivery backpressure to %s:%s; retrying in %.2fs (attempt %d/3)",
+                    job["id"], platform_name, chat_id, delay, attempts + 1,
+                )
+                time.sleep(delay)
+                attempts += 1
+                retry_coro = _send_to_platform(
+                    platform,
+                    pconfig,
+                    chat_id,
+                    cleaned_delivery_content,
+                    thread_id=thread_id,
+                    media_files=media_files,
+                )
+                try:
+                    result = asyncio.run(retry_coro)
+                except RuntimeError:
+                    retry_coro.close()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(
+                            asyncio.run,
+                            _send_to_platform(
+                                platform,
+                                pconfig,
+                                chat_id,
+                                cleaned_delivery_content,
+                                thread_id=thread_id,
+                                media_files=media_files,
+                            ),
+                        )
+                        result = future.result(timeout=30)
+                except Exception as e:
+                    msg = f"delivery to {platform_name}:{chat_id} failed: {e}"
+                    logger.error("Job '%s': %s", job["id"], msg)
+                    delivery_errors.append(msg)
+                    result = None
+                    break
+
             if result and result.get("error"):
                 msg = f"delivery error: {result['error']}"
                 logger.error("Job '%s': %s", job["id"], msg)
@@ -917,6 +966,28 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
     if delivery_errors:
         return "; ".join(delivery_errors)
     return None
+
+
+def _is_delivery_backpressure_error(error: object) -> bool:
+    if not error:
+        return False
+    text = str(error).lower()
+    return "429" in text or "rate limit" in text or "rate-limited" in text or "retry_after" in text
+
+
+def _delivery_backpressure_delay(error: object) -> float:
+    """Best-effort bounded sleep for transient delivery rate limits."""
+    text = str(error or "")
+    delay = 1.0
+    try:
+        import re
+
+        match = re.search(r"retry_after[=\":\s]+([0-9]+(?:\.[0-9]+)?)", text, flags=re.I)
+        if match:
+            delay = float(match.group(1))
+    except Exception:
+        pass
+    return max(0.1, min(delay + 0.1, 5.0))
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 120  # seconds
@@ -1103,6 +1174,63 @@ def _parse_wake_gate(script_output: str) -> bool:
     if not isinstance(gate, dict):
         return True
     return gate.get("wakeAgent", True) is not False
+
+
+def _attempt_pre_alert_fix(job_name: str, message: str, timeout: int = 180) -> Tuple[bool, str]:
+    """Run an optional local safe-fix hook before delivering a cron failure.
+
+    The hook is intentionally outside the core scheduler contract. If no local
+    OpenClaw hook exists, or if the hook fails, the original alert still fires
+    with the attempted-fix context attached. A recovered hook suppresses the
+    alert so no-agent watchdogs do not page after they repaired themselves.
+    """
+    candidates = []
+    configured = os.environ.get("HERMES_CRON_PRE_ALERT_FIX")
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    else:
+        candidates.append(_get_hermes_home() / "scripts" / "openclaw_pre_alert_fix.sh")
+        candidates.append(Path.home() / ".openclaw" / "workspace" / "scripts" / "attempt_pre_alert_fix.py")
+
+    hook = next((path for path in candidates if path.exists()), None)
+    if hook is None:
+        return False, "no local pre-alert fix hook found"
+
+    if hook.suffix == ".py":
+        argv = [sys.executable, str(hook), "--job-name", job_name, "--message", message, "--json"]
+    else:
+        argv = [str(hook), job_name, message]
+
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=str(hook.parent.parent if hook.suffix == ".py" else hook.parent),
+            env=os.environ.copy(),
+            **({"creationflags": windows_hide_flags()} if sys.platform == "win32" else {}),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"pre-alert fix timed out after {timeout}s via {hook}"
+    except Exception as exc:
+        return False, f"pre-alert fix failed to run via {hook}: {exc}"
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    combined = "\n".join(part for part in [stdout, stderr] if part).strip()
+    recovered = False
+    if stdout:
+        try:
+            payload = json.loads(stdout)
+            recovered = bool(isinstance(payload, dict) and payload.get("recovered") is True)
+        except Exception:
+            recovered = proc.returncode == 0
+    else:
+        recovered = proc.returncode == 0
+
+    detail = combined[-3000:] if combined else f"pre-alert fix exited {proc.returncode} via {hook}"
+    return recovered, detail
 
 
 def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
@@ -1437,12 +1565,27 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         now_iso = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
 
         if not ok:
-            # Script crashed / timed out / exited non-zero.  Deliver the
-            # error so the user knows the watchdog itself broke — silent
-            # failure for an alerting job is the worst-case outcome.
+            # Script crashed / timed out / exited non-zero. Before paging, try
+            # the optional local safe-fix hook. If it recovers, stay silent.
+            recovered, fix_detail = _attempt_pre_alert_fix(job_name, output)
+            if recovered:
+                doc = (
+                    f"# Cron Job: {job_name}\n\n"
+                    f"**Job ID:** {job_id}\n"
+                    f"**Run Time:** {now_iso}\n"
+                    f"**Mode:** no_agent (script)\n"
+                    f"**Status:** recovered by pre-alert fix\n\n"
+                    f"Original failure:\n{output}\n\n"
+                    f"Pre-alert fix:\n{fix_detail}\n"
+                )
+                return True, doc, SILENT_MARKER, None
+
+            # Safe fix did not recover. Deliver the error so the user knows
+            # the watchdog itself broke, but include the attempted-fix result.
+            output_with_fix = f"{output}\n\nPre-alert fix attempted, not recovered:\n{fix_detail}"
             alert = (
                 f"⚠ Cron watchdog '{job_name}' script failed\n\n"
-                f"{output}\n\n"
+                f"{output_with_fix}\n\n"
                 f"Time: {now_iso}"
             )
             doc = (
@@ -1451,9 +1594,9 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"**Run Time:** {now_iso}\n"
                 f"**Mode:** no_agent (script)\n"
                 f"**Status:** script failed\n\n"
-                f"{output}\n"
+                f"{output_with_fix}\n"
             )
-            return False, doc, alert, output
+            return False, doc, alert, output_with_fix
 
         # Honour the wakeAgent gate as a silent signal — `wakeAgent: false`
         # means "nothing to report this tick", same as empty stdout.
