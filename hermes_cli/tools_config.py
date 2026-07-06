@@ -1029,7 +1029,7 @@ def _run_cua_driver_installer(label: str = "Installing", verbose: bool = True) -
     _clear_stale_cua_install_lock()
 
     # POSIX: run the installer in its own process group so a timeout kill
-    # takes out the whole `curl | bash` pipeline (and the exec'd
+    # takes out the whole curl-to-shell installer pipeline (and the exec'd
     # _install-rust.sh), not just the outer shell. Otherwise the surviving
     # grandchildren keep holding the install lock, wedging every later run.
     popen_kwargs = {}
