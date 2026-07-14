@@ -175,6 +175,28 @@ def test_short_generated_summary_keeps_abnormal_turn_explainer(monkeypatch):
     assert result["final_response"] == "The\n\niteration-limit explanation"
 
 
+def test_substantive_generated_summary_discloses_iteration_limit(monkeypatch):
+    """A plausible progress summary must not hide that the task stopped early."""
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+    agent = _LimitAgent(completion_explainer=True)
+    monkeypatch.setattr(
+        agent,
+        "_handle_max_iterations",
+        lambda *_args: (
+            "The candidate is complete and a fresh independent review is running."
+        ),
+    )
+
+    result = _finalize(agent, final_response=None, exit_reason="unknown")
+
+    assert result["final_response"] == (
+        "The candidate is complete and a fresh independent review is running."
+        "\n\niteration-limit explanation"
+    )
+    assert result["completed"] is False
+    assert result["turn_exit_reason"] == "max_iterations_reached(60/60)"
+
+
 def test_short_preserved_verification_response_is_not_rewritten(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     agent = _LimitAgent(completion_explainer=True)

@@ -323,10 +323,13 @@ def finalize_turn(
     # Gate carefully so healthy turns stay quiet:
     #   - ``text_response(...)`` exits never produce an explanation
     #     (handled inside the formatter), so a terse ``Done.`` is silent.
-    #   - We only ACT when there is no genuinely usable reply this turn:
-    #     an empty response, the "(empty)" terminal sentinel, or a
-    #     suspiciously short partial fragment with no terminating
-    #     punctuation (e.g. "The").  A real short answer keeps its text.
+    #   - Empty, truncated, and partially recovered responses still receive
+    #     the existing explanation.
+    #   - A model-generated iteration-limit summary may look like a normal
+    #     progress update even though the assigned task did not finish. Append
+    #     the deterministic explanation to every such summary so users never
+    #     have to ask whether the agent silently stopped. Deliberately
+    #     preserved verification responses retain their exact prior behavior.
     if not interrupted:
         try:
             if agent._turn_completion_explainer_enabled():
@@ -345,10 +348,15 @@ def finalize_turn(
                 _is_partial_stream_recovery = (
                     str(_turn_exit_reason) == "partial_stream_recovery"
                 )
+                _must_disclose_iteration_limit = (
+                    iteration_limit_fallback
+                    and not preserved_verification_fallback
+                )
                 if (
                     _is_empty_terminal
                     or _is_partial_fragment
                     or _is_partial_stream_recovery
+                    or _must_disclose_iteration_limit
                 ):
                     _explanation = agent._format_turn_completion_explanation(
                         _turn_exit_reason
@@ -358,10 +366,9 @@ def finalize_turn(
                             # Replace the bare "(empty)"/blank sentinel with
                             # the actionable explanation.
                             final_response = _explanation
-                        else:
-                            # Keep the partial fragment, append the reason so
-                            # the user sees both what arrived and why it
-                            # stopped.
+                        elif _explanation not in _stripped:
+                            # Keep recovered content or the generated summary,
+                            # then state deterministically why the turn stopped.
                             final_response = (
                                 _stripped + "\n\n" + _explanation
                             )

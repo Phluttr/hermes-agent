@@ -118,7 +118,11 @@ def test_intermediate_ack_uses_summary_instead_of_premature_text(agent, monkeypa
     ):
         result = agent.run_conversation("inspect /tmp/project")
 
-    assert result["final_response"] == "verified summary."
+    assert result["final_response"] == (
+        "verified summary.\n\n"
+        "⚠️ No reply: the maximum tool-iteration limit was reached before a "
+        "final answer. Send `continue` to keep going, or raise `max_iterations`."
+    )
     assert result["turn_exit_reason"] == "max_iterations_reached(1/1)"
     agent._handle_max_iterations.assert_called_once()
 
